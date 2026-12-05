@@ -3,6 +3,7 @@
 
 import copy
 import math
+import os
 import threading
 import time
 from functools import lru_cache
@@ -16,7 +17,7 @@ from .geo import haversine_mi
 NOMINATIM = "https://nominatim.openstreetmap.org/search"
 PHOTON = "https://photon.komoot.io/api/"
 OSRM = "https://router.project-osrm.org/route/v1/driving"
-OPEN_METEO = "https://api.open-meteo.com/v1/forecast"
+WEATHERAPI_URL = "https://api.weatherapi.com/v1/forecast.json"
 
 HEADERS = {
     "User-Agent": "RouteWise/1.0 (https://github.com/rahulshend/routewise)",
@@ -25,9 +26,7 @@ HEADERS = {
 
 TIMEOUT = 20
 
-# Gusts are used as the wind-risk value for trucks.
-WIND_FIELD = "wind_gusts_10m"
-
+# WeatherAPI gust speed is used as the wind-risk value for trucks.
 M_TO_MI = 0.000621371
 
 # Reuse successful weather responses for 15 minutes per backend instance.
@@ -380,19 +379,17 @@ def fetch_routes(origin, destination):
 
 
 def _fetch_weather_with_retry(params):
-    """Fetch weather with limited retries for rate limits and server errors."""
-
+    """Fetch one checkpoint forecast from WeatherAPI with limited retries."""
     for attempt in range(3):
         try:
             response = requests.get(
-                OPEN_METEO,
+                WEATHERAPI_URL,
                 params=params,
                 headers=HEADERS,
                 timeout=TIMEOUT,
             )
 
             status = response.status_code
-
             if status == 429 or status >= 500:
                 if attempt < 2:
                     retry_after = response.headers.get("Retry-After")
@@ -402,29 +399,39 @@ def _fetch_weather_with_retry(params):
                         wait = 2 ** (attempt + 1)
 
                     print(
-                        f"[Weather service] HTTP {status}; retrying in {wait}s",
+                        f"[WeatherAPI] HTTP {status}; retrying in {wait}s",
                         flush=True,
                     )
                     time.sleep(wait)
                     continue
 
             response.raise_for_status()
-            return response.json()
+            data = response.json()
 
+            if isinstance(data, dict) and data.get("error"):
+                message = data["error"].get("message", "Unknown API error")
+                print(f"[WeatherAPI] API rejected request: {message}", flush=True)
+                raise UpstreamError(
+                    "Weather service rejected the request. Check the API key and plan."
+                )
+
+            return data
+
+        except UpstreamError:
+            raise
         except requests.HTTPError as exc:
             status = getattr(exc.response, "status_code", None)
             print(
-                f"[Weather service] API ERROR | Status: {status} | "
+                f"[WeatherAPI] API ERROR | Status: {status} | "
                 f"Error: {type(exc).__name__}: {exc}",
                 flush=True,
             )
             raise UpstreamError(
                 "Weather service is unavailable right now. Please try again."
             ) from exc
-
         except (requests.RequestException, ValueError) as exc:
             print(
-                f"[Weather service] API ERROR | "
+                f"[WeatherAPI] API ERROR | "
                 f"Error: {type(exc).__name__}: {exc}",
                 flush=True,
             )
@@ -437,17 +444,76 @@ def _fetch_weather_with_retry(params):
     )
 
 
+def _weather_for_coordinate(lat, lon, api_key):
+    """Convert WeatherAPI's hourly forecast into RouteWise's common format."""
+    params = {
+        "key": api_key,
+        "q": f"{lat:.4f},{lon:.4f}",
+        "days": 3,
+        "aqi": "no",
+        "alerts": "no",
+    }
+    data = _fetch_weather_with_retry(params)
+
+    try:
+        forecast_days = data["forecast"]["forecastday"]
+        hours = [
+            hour
+            for day in forecast_days
+            for hour in day.get("hour", [])
+        ]
+
+        if not hours:
+            raise KeyError("forecastday.hour")
+
+        # WeatherAPI timestamps are Unix seconds. RouteWise uses hourly arrays
+        # beginning at the first returned hour, just like its previous provider.
+        return {
+            "start": int(hours[0]["time_epoch"]),
+            "wind": [
+                float(hour.get("gust_mph") or hour.get("wind_mph") or 0)
+                for hour in hours
+            ],
+            "rain": [
+                float(hour.get("precip_in") or 0)
+                for hour in hours
+            ],
+            "snow": [
+                float(hour.get("snow_cm") or 0) / 2.54
+                for hour in hours
+            ],
+            "temp": [
+                float(hour.get("temp_f") or 0)
+                for hour in hours
+            ],
+        }
+    except (KeyError, TypeError, ValueError) as exc:
+        print(
+            f"[WeatherAPI] Unexpected response format: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        raise UpstreamError(
+            "Weather service returned incomplete forecast data. Please try again."
+        ) from exc
+
+
 def fetch_weather(points):
     """
-    Fetch hourly weather for each (lat, lon).
+    Fetch hourly WeatherAPI forecasts for each (lat, lon).
 
-    Uses coordinate deduplication and a 15-minute in-memory cache.
-    Returns:
-        start, wind, rain, snow, temp
+    Free WeatherAPI accounts support a 3-day forecast. Requests are made
+    once per unique checkpoint, and successful results are cached for 15 min.
+    Returns RouteWise-compatible start, wind, rain, snow and temp arrays.
     """
-
     if not points:
         return []
+
+    api_key = os.environ.get("WEATHERAPI_KEY", "").strip()
+    if not api_key:
+        print("[WeatherAPI] WEATHERAPI_KEY environment variable is missing", flush=True)
+        raise UpstreamError(
+            "Weather service is not configured. Please try again later."
+        )
 
     # Round coordinates and remove duplicates while preserving order.
     original_keys = [
@@ -457,86 +523,25 @@ def fetch_weather(points):
     unique_keys = list(dict.fromkeys(original_keys))
     cache_key = tuple(unique_keys)
 
-    # Keep the lock during fetching to prevent duplicate concurrent requests.
+    # Keep the lock during fetching to avoid duplicate concurrent API calls.
     with _WEATHER_CACHE_LOCK:
         cached = _WEATHER_CACHE.get(cache_key)
 
         if cached and time.monotonic() - cached["time"] < WEATHER_CACHE_TTL:
-            print("[Weather service] Cache hit", flush=True)
+            print("[WeatherAPI] Cache hit", flush=True)
             weather_by_key = cached["data"]
         else:
             print(
-                f"[Weather service] Cache miss; fetching {len(unique_keys)} "
-                f"unique checkpoints",
+                f"[WeatherAPI] Cache miss; fetching "
+                f"{len(unique_keys)} unique checkpoints",
                 flush=True,
             )
 
-            fetched = []
-
-            for i in range(0, len(unique_keys), 50):
-                chunk = unique_keys[i:i + 50]
-
-                params = {
-                    "latitude": ",".join(f"{lat:.4f}" for lat, _ in chunk),
-                    "longitude": ",".join(f"{lon:.4f}" for _, lon in chunk),
-                    "hourly": (
-                        f"rain,showers,snowfall,"
-                        f"{WIND_FIELD},temperature_2m"
-                    ),
-                    "wind_speed_unit": "mph",
-                    "temperature_unit": "fahrenheit",
-                    "precipitation_unit": "inch",
-                    "timeformat": "unixtime",
-                    "timezone": "GMT",
-                    "past_days": 1,
-                    "forecast_days": 11,
-                }
-
-                data = _fetch_weather_with_retry(params)
-
-                if isinstance(data, dict) and data.get("error"):
-                    print(
-                        f"[Weather service] API rejected request: {data}",
-                        flush=True,
-                    )
-                    raise UpstreamError(
-                        "Weather service rejected the request. Please try again."
-                    )
-
-                locations = data if isinstance(data, list) else [data]
-
-                if len(locations) != len(chunk):
-                    raise UpstreamError(
-                        "Weather service returned incomplete checkpoint data."
-                    )
-
-                for location in locations:
-                    hourly = location["hourly"]
-
-                    fetched.append({
-                        "start": hourly["time"][0],
-                        "wind": [
-                            value or 0
-                            for value in hourly[WIND_FIELD]
-                        ],
-                        "rain": [
-                            (rain or 0) + (showers or 0)
-                            for rain, showers in zip(
-                                hourly["rain"],
-                                hourly["showers"],
-                            )
-                        ],
-                        "snow": [
-                            value or 0
-                            for value in hourly["snowfall"]
-                        ],
-                        "temp": [
-                            value if value is not None else 0
-                            for value in hourly["temperature_2m"]
-                        ],
-                    })
-
-            weather_by_key = dict(zip(unique_keys, fetched))
+            weather_by_key = {}
+            for lat, lon in unique_keys:
+                weather_by_key[(lat, lon)] = _weather_for_coordinate(
+                    lat, lon, api_key
+                )
 
             # Cache only complete, successful responses.
             _WEATHER_CACHE[cache_key] = {
@@ -552,7 +557,7 @@ def fetch_weather(points):
                 )
                 _WEATHER_CACHE.pop(oldest_key, None)
 
-        # Restore the original checkpoint order, including repeated coordinates.
+        # Restore original checkpoint order, including repeated coordinates.
         return [
             copy.deepcopy(weather_by_key[key])
             for key in original_keys

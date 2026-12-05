@@ -182,10 +182,10 @@ def plan_trip(
             "Load weight must be between 0 and 150,000 lb."
         )
 
-    if not now - timedelta(hours=24) <= departure <= now + timedelta(days=7):
+    if not now - timedelta(hours=24) <= departure <= now + timedelta(days=3):
         raise ValidationError(
-            "Departure must be within the next 7 days (forecast range)."
-        )
+            "Departure must be within the next 3 days (WeatherAPI free plan forecast range)."
+    )
 
     # Geocode origin and destination.
     o = geocoder(origin)
